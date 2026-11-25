@@ -77,6 +77,9 @@ DEFAULT_OPTIONS = {
     "memory_mode": "shared",    # shared=共享记忆 / private=各账号独立记忆
     "keepalive": True,          # 签到后自动为无会话账号发起保活会话（连签保障）
     "keepalive_prompt": "1+1等于几？只回答数字，不要解释。",
+    "keepalive_delete_session": False,  # 保活会话完成后自动删除本次会话（默认关：与原行为一致，会话保留）
+    "keepalive_cleanup_history": False,  # 批量保活后顺带清理历史中“仅含保活问答”的纯保活会话（默认关：破坏性操作，需手动开启）
+    "keepalive_cleanup_preview_only": True,  # 清理仅预览不执行（默认开：防误删；关闭后才允许真正删除）
     "auto_checkin_interval": 30,  # 运行期自动补签间隔（分钟，0=关闭）
     "token_refresh": True,        # 每日刷新 refresh token（防止长期闲置掉登录）
     "credit_guard": False,          # 长任务保护：积分不足时自动切到富余账号
@@ -761,6 +764,7 @@ WB_ENDPOINT = "https://www.workbuddy.cn"
 KEYCACHE_PATH = TOOL_DIR / "keycache.json"
 BENEFIT_CACHE_PATH = TOOL_DIR / "benefit_cache.json"
 USAGE_HISTORY_PATH = TOOL_DIR / "usage_history.json"
+WARN_DAYS = 3  # 积分到期预警阈值（天）：小于等于该天数的批次标红提醒
 
 
 def _get_main_pid():
@@ -1710,18 +1714,18 @@ def benefit_snapshot(log):
     for p in load_profiles().values():
         packs = resource_summary(p, log=log) or []
         now = datetime.now()
-        exp7 = total = 0.0
+        exp_warn = total = 0.0
         nearest = None
         for pk in packs:
             total += pk['remain']
             if pk.get('expire'):
                 days = (datetime.fromtimestamp(pk['expire'] / 1000) - now).days
-                if 0 <= days <= 7:
-                    exp7 += pk['remain']
+                if 0 <= days <= WARN_DAYS:
+                    exp_warn += pk['remain']
                 if nearest is None or pk['expire'] < nearest.get('expire', 0):
                     nearest = pk
         snap['accounts'].append({'alias': p.display, 'uid': p.uid,
-                                 'exp7': round(exp7, 1),
+                                 'exp_warn': round(exp_warn, 1),
                                  'total': round(total, 1),
                                  'nearest': ({'remain': nearest['remain'],
                                               'expire': nearest['expire']} if nearest else None)})
@@ -2014,6 +2018,23 @@ async def _keepalive_turn(ws_url: str, prompt: str, log=print) -> bool:
             await asyncio.sleep(2)
         else:
             raise RuntimeError("会话界面未就绪（应用可能仍在启动或界面结构有变化）。")
+
+        # 0.5 保活必须在新会话里发，不能追加到历史会话：触发“新建会话”快捷键
+        #     （WorkBuddy 注册命令 new-conversation，Win 默认 Ctrl+N），等新会话编辑器挂载
+        log("    新建空会话以发送保活提示词（不污染历史会话）…")
+        for _nk in (
+                {"type": "keyDown", "modifiers": 2, "key": "n", "code": "KeyN",
+                 "windowsVirtualKeyCode": 78, "nativeVirtualKeyCode": 78},
+                {"type": "keyUp", "modifiers": 2, "key": "n", "code": "KeyN",
+                 "windowsVirtualKeyCode": 78, "nativeVirtualKeyCode": 78}):
+            await send("Input.dispatchKeyEvent", _nk)
+        _tn = time.time()
+        while time.time() - _tn < 20:
+            await asyncio.sleep(1)
+            _stn = await state()
+            if _stn.get("editor") and _stn.get("modelTrigger") \
+                    and "停止" not in (_stn.get("label") or ""):
+                break
 
         # 1. 模型选择：解析各档倍率，取最低；解析不了就保持默认
         target_idx = None
@@ -2568,6 +2589,241 @@ class _KeepaliveLock:
         return False
 
 
+def _max_session_updated_at() -> int:
+    """本地库未删除会话的最大 updated_at（毫秒）；读不到返回 0。只读。"""
+    if not DB_PATH.is_file():
+        return 0
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute(
+                "SELECT COALESCE(MAX(updated_at), 0) FROM sessions WHERE deleted_at IS NULL").fetchone()
+            return int(row[0] or 0)
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
+
+
+def _delete_conversation(profile, cid: str, log=print) -> bool:
+    """调用 WorkBuddy 云端接口删除指定会话：POST /v2/as/conversations/{id}/delete，body {}。
+
+    204 / 空响应 / code=0 视为成功；404/410 视为已删除；其余失败返回 False（不抛异常）。
+    """
+    import urllib.request
+    import urllib.error
+    r = decrypt_auth_token(profile, log)
+    if not r:
+        return False
+    uid, token = r
+    url = f"{WB_ENDPOINT}/v2/as/conversations/{cid}/delete"
+    req = urllib.request.Request(
+        url, data=b"{}", method="POST",
+        headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {token}',
+                 'X-User-Id': uid, 'Accept-Language': 'zh',
+                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                               '(KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            text = resp.read().decode('utf-8', 'ignore')
+            if resp.status == 204 or not text.strip():
+                return True
+            try:
+                out = json.loads(text)
+            except ValueError:
+                return True  # 2xx 但非 JSON，按成功处理
+            return out.get('code') in (0, None)
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return True  # 已不存在，视同成功
+        try:
+            detail = e.read().decode('utf-8', 'ignore')[:160]
+        except Exception:  # noqa: BLE001
+            detail = ""
+        log(f"  删除会话接口返回 HTTP {e.code}：{detail}")
+        return False
+    except Exception as e:  # noqa: BLE001
+        log(f"  删除会话网络错误：{e}")
+        return False
+
+
+def _delete_keepalive_session(profile, newer_than: int, log=print) -> bool:
+    """删除保活刚创建的会话：定位 updated_at > newer_than 且近 5 分钟内新建的会话，走云端删除。
+
+    只删保活窗口期内新建的会话，避免误删用户既有会话；任何异常都返回 False，不影响主流程。
+    """
+    if not DB_PATH.is_file():
+        log("  未找到本地会话库，跳过删除保活会话。")
+        return False
+    cutoff_created = int((time.time() - 300) * 1000)
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute(
+                "SELECT id FROM sessions WHERE deleted_at IS NULL "
+                "AND updated_at > ? AND created_at >= ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (newer_than, cutoff_created)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        log(f"  删除保活会话：读取本地库失败：{e}")
+        return False
+    if not row:
+        log("  未定位到保活新建的会话，跳过删除。")
+        return False
+    cid = row[0]
+    log(f"  定位到保活会话 {cid[:8]}…，调用云端删除 …")
+    try:
+        ok = _delete_conversation(profile, cid, log)
+    except Exception as e:  # noqa: BLE001
+        log(f"  删除保活会话异常（不影响主流程）：{e}")
+        ok = False
+    log(f"  保活会话删除{'成功' if ok else '失败'}（不影响签到与连签计数）。")
+    return ok
+
+
+def _keepalive_signatures(cfg: dict) -> list[str]:
+    """判定“保活提示词”的签名子串：默认独特短语 + 当前配置的保活 prompt。"""
+    sigs = ["只回答数字，不要解释"]
+    p = (cfg.get("keepalive_prompt") or "").strip()
+    if p and p not in sigs:
+        sigs.append(p)
+    return sigs
+
+
+def _index_session_jsonl() -> dict[str, str]:
+    """建立 会话id -> 本地 jsonl 正文路径 索引（~/.workbuddy/projects/*/<sid>.jsonl）。只读。"""
+    import glob
+    idx: dict[str, str] = {}
+    for p in glob.glob(str(WB_DIR / "projects" / "*" / "*.jsonl")):
+        idx.setdefault(Path(p).stem, p)
+    return idx
+
+
+def _is_pure_keepalive_session(sid: str, sigs: list[str],
+                               jsonl_index: dict[str, str]) -> bool:
+    """只读判定会话是否“纯保活”：恰好 1 条用户消息且含保活签名、无工具调用、有回复。
+
+    只凭正文核实，绝不看标题——避免把“保活后继续聊过”的会话误删。
+    """
+    path = jsonl_index.get(sid)
+    if not path:
+        return False
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    user_n = asst_n = fc = 0
+    user_has_sig = False
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        t = obj.get("type")
+        if t == "message":
+            role = obj.get("role")
+            if role == "user":
+                user_n += 1
+                c = obj.get("content")
+                cs = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+                if any(s in cs for s in sigs):
+                    user_has_sig = True
+            elif role == "assistant":
+                asst_n += 1
+        elif t in ("function_call", "function_call_result"):
+            fc += 1
+    return user_n == 1 and user_has_sig and fc == 0 and asst_n >= 1
+
+
+def _managed_session_candidates() -> list[tuple[str, str, str]]:
+    """从各账号 sidebar-list-snapshot.json 收集候选 (sid, title, owner_uid)。
+
+    跳过后台自动化会话（每日巡检/每日提醒）与非本地传输会话（无本地正文可核实）。
+    本地会话可能在多个账号侧栏都可见，因此不在这里去重。
+    """
+    out: list[tuple[str, str, str]] = []
+    for uid, prof in load_profiles().items():
+        snap = WB_DIR / uid / "sidebar-list-snapshot.json"
+        if not snap.is_file():
+            continue
+        try:
+            data = json.loads(snap.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for it in data.get("items", []) or []:
+            if it.get("isBackgroundAutomation"):
+                continue
+            if it.get("transport") != "local":
+                continue
+            sid = it.get("id")
+            if not sid:
+                continue
+            out.append((sid, it.get("title", "") or "", uid))
+    return out
+
+
+def cleanup_pure_keepalive_sessions(cfg: dict, log=print, execute: bool = False) -> dict:
+    """清理历史中“仅含保活问答”的纯保活会话。
+
+    execute=False 只做只读 dry-run 返回候选；execute=True 才调用云端删除。
+    单条失败隔离；删除前必须正文核实为纯保活，绝不因标题相似误删。
+    """
+    profiles = load_profiles()
+    if not profiles:
+        log("没有已登记账号，跳过清理。")
+        return {"candidates": [], "deleted": 0, "failed": 0}
+    sigs = _keepalive_signatures(cfg)
+    idx = _index_session_jsonl()
+    raw = _managed_session_candidates()
+    owners: dict[str, list[str]] = {}      # sid -> [可见该会话的账号 uid]（保序）
+    titles: dict[str, str] = {}
+    for sid, title, owner in raw:
+        titles.setdefault(sid, title)
+        owners.setdefault(sid, []).append(owner)
+    candidates = [(sid, titles[sid]) for sid in owners
+                  if _is_pure_keepalive_session(sid, sigs, idx)]
+    log(f"扫描候选本地会话 {len(owners)} 个，其中纯保活 {len(candidates)} 个"
+        f"（正常对话与自动化会话均已保留）。")
+    result = {"candidates": candidates, "deleted": 0, "failed": 0}
+    if not execute:
+        for sid, title in candidates[:20]:
+            log(f"  [将删除] {(title or '(无标题)')[:24]:<24} {sid[:8]}")
+        if len(candidates) > 20:
+            log(f"  …另有 {len(candidates) - 20} 个，不再逐一列出。")
+        return result
+    if not candidates:
+        log("没有需要清理的纯保活会话。")
+        return result
+    for sid, title in candidates:
+        ok = False
+        last_err = ""
+        for owner in owners.get(sid, []):
+            prof = profiles.get(owner)
+            if prof is None:
+                continue
+            try:
+                ok = _delete_conversation(prof, sid, log)
+            except Exception as e:  # noqa: BLE001
+                last_err = str(e)
+                ok = False
+            if ok:
+                break
+        if ok:
+            result["deleted"] += 1
+            log(f"  ✓ 已删除 {(title or '(无标题)')[:24]:<24} {sid[:8]}")
+        else:
+            result["failed"] += 1
+            log(f"  ✗ 删除失败 {(title or '(无标题)')[:24]:<24} {sid[:8]}"
+                + (f"：{last_err}" if last_err else ""))
+    log(f"清理完成：成功 {result['deleted']} 个，失败 {result['failed']} 个。")
+    return result
+
+
 def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
     """连签保障：确保每个账号今天都发生过一次会话（系统判定活跃、发连签奖励的依据）。
 
@@ -2650,9 +2906,16 @@ def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
                         else:
                             okc2, msgc = daily_checkin(prof, log=log)
                             log(f"  {prof.display} 签到（卡片未出现，走 API）：{msgc}")
+                    before_max = _max_session_updated_at()
                     if drive_keepalive_session(ws_url, prompt, log):
                         mark_keepalive_done(prof.uid)
                         log(f"✓ {prof.display} 保活会话完成，今天可正常累计连签。")
+                        if cfg.get("keepalive_delete_session"):
+                            try:
+                                _delete_keepalive_session(prof, before_max, log)
+                            except Exception as e:  # noqa: BLE001
+                                log(f"⚠ {prof.display} 保活会话删除失败"
+                                    f"（不影响签到/连签）：{e}")
                     else:
                         raise RuntimeError("保活会话未完成。")
                 except Exception as e:  # noqa: BLE001
@@ -2669,6 +2932,15 @@ def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
                     sw.switch_to(origin_uid)
             except Exception as e:  # noqa: BLE001
                 log(f"⚠ 恢复现场失败：{e}")
+        # 批量保活结束后处理历史纯保活会话；仅预览保护开启时只列候选，绝不删除
+        if cfg.get("keepalive_cleanup_history"):
+            try:
+                preview_only = bool(cfg.get("keepalive_cleanup_preview_only", True))
+                if preview_only:
+                    log("历史清理处于“仅预览不执行”模式：仅列出候选，不会删除。")
+                cleanup_pure_keepalive_sessions(cfg, log, execute=not preview_only)
+            except Exception as e:  # noqa: BLE001
+                log(f"⚠ 清理历史保活会话失败（不影响签到/连签）：{e}")
     return ok_all
 
 
@@ -2915,14 +3187,16 @@ def run_gui() -> None:
         if not snap or not snap.get('accounts'):
             banner.insert("end", "积分提醒：暂无数据，点此打开积分面板刷新", ("gray",))
         else:
-            reds = [(a['alias'], a['exp7']) for a in snap['accounts'] if a.get('exp7', 0) > 0]
+            reds = [(a['alias'], a.get('exp_warn', a.get('exp7', 0)))
+                    for a in snap['accounts']
+                    if a.get('exp_warn', a.get('exp7', 0)) > 0]
             ts = (snap.get('updated_at') or '')[5:16].replace('T', ' ')
             bal = "，".join(f"{a['alias']} {a['total']:g}" for a in snap['accounts'])
             if reds:
-                banner.insert("end", "⚠ 7 天内到期 ", ("red",))
+                banner.insert("end", f"⚠ {WARN_DAYS} 天内到期 ", ("red",))
                 banner.insert("end", "，".join(f"{a} {v:g} 分" for a, v in reds), ("red",))
             else:
-                banner.insert("end", "✓ 7 天内无积分到期", ("gray",))
+                banner.insert("end", f"✓ {WARN_DAYS} 天内无积分到期", ("gray",))
             banner.insert("end", f"　· 余额 {bal} · 截至 {ts}，点击看明细", ("gray",))
             fc = burn_forecast()
             if fc and fc.get('days') is not None:
@@ -3501,7 +3775,7 @@ def run_gui() -> None:
             refresh()
 
     def export_backup() -> None:
-        path = filedialog.asksaveasfilename(defaultextension=".zip", initialfile="wb-switcher-backup.zip",
+        path = filedialog.asksaveasfilename(defaultextension=".zip", initialfile="wb-switcher-config.zip",
                                             filetypes=[("ZIP", "*.zip")], parent=root)
         if not path:
             return
@@ -3515,10 +3789,12 @@ def run_gui() -> None:
                 for f in (KEYCACHE_PATH, CONFIG_PATH, USAGE_HISTORY_PATH, BENEFIT_CACHE_PATH):
                     if f.is_file():
                         z.write(f, f.name)
-            ui_log("info", f"已导出账号数据备份：{path}")
+            ui_log("info", f"已导出账号与配置：{path}")
             messagebox.showinfo("导出完成",
-                                f"已导出到：\n{path}\n\n注意：令牌加密与当前电脑绑定，"
-                                "跨电脑导入后各账号需重新登录一次。",
+                                f"已导出到：\n{path}\n\n"
+                                "包含：账号登录快照、配置、令牌解密密钥缓存。\n"
+                                "在新电脑部署切换器后导入此文件，即可直接拥有全部账号信息，"
+                                "无需重新登记。\n（对话记忆未导出；令牌过期后仍需重新登录。）",
                                 parent=root)
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("导出失败", str(e), parent=root)
@@ -3527,7 +3803,7 @@ def run_gui() -> None:
         path = filedialog.askopenfilename(filetypes=[("ZIP", "*.zip")], parent=root)
         if not path:
             return
-        if not messagebox.askyesno("导入账号数据", "将覆盖当前的账号快照与配置文件，是否继续？",
+        if not messagebox.askyesno("导入账号与配置", "将覆盖当前的账号快照与配置文件，是否继续？",
                                    parent=root):
             return
         try:
@@ -3544,13 +3820,29 @@ def run_gui() -> None:
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     with z.open(m) as src, open(target, 'wb') as dst:
                         dst.write(src.read())
-            ui_log("info", f"已导入账号数据备份：{path}")
+            ui_log("info", f"已导入账号与配置：{path}")
             refresh()
             refresh_banner_async()
-            messagebox.showinfo("导入完成",
-                                "导入完成。若备份来自其他电脑，各账号需在 WorkBuddy 重新登录一次"
-                                "（令牌加密与电脑绑定）。",
-                                parent=root)
+            # 校验令牌是否可用（导入的 keycache 应能解密各账号快照），给用户明确反馈
+            ready, failed = [], []
+            for p in load_profiles().values():
+                try:
+                    uid, tok = decrypt_auth_token(p, lambda _m: None)
+                    (ready if (uid and tok) else failed).append(p.display)
+                except Exception:  # noqa: BLE001
+                    failed.append(p.display)
+            if not load_profiles():
+                msg = "导入完成，但未读到任何账号信息。"
+            elif not failed:
+                msg = f"导入完成：{len(ready)} 个账号已就绪，令牌可正常使用，无需重新登记。"
+            elif ready:
+                msg = (f"导入完成：{len(ready)} 个账号已就绪；"
+                       f"{len(failed)} 个账号令牌无法解密（缺少密钥缓存或来源电脑不同），"
+                       f"需在 WorkBuddy 重新登录：{'、'.join(failed)}")
+            else:
+                msg = (f"导入完成：{len(failed)} 个账号已登记，但令牌均无法解密，"
+                       "需在 WorkBuddy 重新登录。")
+            messagebox.showinfo("导入完成", msg, parent=root)
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("导入失败", str(e), parent=root)
 
@@ -3589,9 +3881,9 @@ def run_gui() -> None:
     helpmenu.add_separator()
     helpmenu.add_command(label="退出", command=lambda: (stop_tray(), root.destroy()))
     backupmenu = tk.Menu(menubar, tearoff=0)
-    backupmenu.add_command(label="导出账号数据…", command=export_backup)
-    backupmenu.add_command(label="导入账号数据…", command=import_backup)
-    menubar.add_cascade(label="备份", menu=backupmenu)
+    backupmenu.add_command(label="导出账号与配置…", command=export_backup)
+    backupmenu.add_command(label="导入账号与配置…", command=import_backup)
+    menubar.add_cascade(label="数据迁移", menu=backupmenu)
     menubar.add_cascade(label="帮助", menu=helpmenu)
     root.configure(menu=menubar)
 
@@ -3817,6 +4109,7 @@ def build_benefits_tab(host, sw):
         state = "disabled" if b else "normal"
         btn_refresh.configure(state=state)
         btn_checkin.configure(state=state)
+        btn_cleanup.configure(state=state)
 
     def poll():
         try:
@@ -3851,6 +4144,38 @@ def build_benefits_tab(host, sw):
                     if pending["refresh"]:  # 签到完成后补一次刷新（等 busy 释放再跑）
                         pending["refresh"] = False
                         refresh_data(True)
+                elif kind == "cleanup_preview":
+                    # 先 dry-run 拿候选；仅预览保护开启时只展示，关闭后也须二次确认才删除
+                    cands = payload or []
+                    from tkinter import messagebox
+                    if not cands:
+                        messagebox.showinfo("清理保活会话",
+                                            "没有检测到仅含保活问答（1+1）的历史会话，无需清理。")
+                    else:
+                        preview = "\n".join(f"  · {(t or '(无标题)')[:20]}"
+                                            for _, t in cands[:12])
+                        more = f"\n  …等共 {len(cands)} 个" if len(cands) > 12 else ""
+                        if sw.cfg.get("keepalive_cleanup_preview_only", True):
+                            messagebox.showinfo(
+                                "仅预览：清理保活会话",
+                                f"检测到 {len(cands)} 个“仅含 1+1 保活问答”的历史会话：\n\n"
+                                f"{preview}{more}\n\n"
+                                "当前已开启“仅预览不执行”，未删除任何会话。\n"
+                                "确认需要删除时，请先关闭该开关，再重新点击清理并二次确认。")
+                            q.put(("log", f"仅预览：检测到 {len(cands)} 个纯保活会话，未执行删除。"))
+                        elif messagebox.askyesno(
+                                "确认清理保活会话",
+                                f"将删除以下 {len(cands)} 个“仅含 1+1 保活问答”的历史会话\n"
+                                f"（已逐条核实正文，正常对话与自动化会话均会保留）：\n\n"
+                                f"{preview}{more}\n\n是否继续？"):
+                            def _job():
+                                def L(m):
+                                    q.put(("log", m))
+                                cleanup_pure_keepalive_sessions(sw.cfg, L, execute=True)
+                                q.put(("refresh", ""))
+                            worker(_job)
+                        else:
+                            q.put(("log", "已取消清理。"))
         except queue.Empty:
             pass
         except tk.TclError:
@@ -3916,7 +4241,7 @@ def build_benefits_tab(host, sw):
                                 days, tag = "已过期", "red"
                             else:
                                 days = dleft
-                                if dleft <= 7:
+                                if dleft <= WARN_DAYS:
                                     tag = "red"
                         return (p.display, pk['name'][:24],
                                 f"{pk['remain']:g}", f"{pk['total']:g}", exp, days), tag
@@ -3964,12 +4289,44 @@ def build_benefits_tab(host, sw):
             q.put(("refresh", ""))  # 交给主线程轮询统一刷新，避免跨线程操作控件
         worker(job)
 
+    def do_cleanup():
+        if busy["f"]:
+            q.put(("log", "当前有任务在执行，请稍候再试。"))
+            return
+        def job():
+            def L(m):
+                q.put(("log", m))
+            res = cleanup_pure_keepalive_sessions(sw.cfg, L, execute=False)
+            q.put(("cleanup_preview", res["candidates"]))
+        worker(job)
+
     def toggle_keepalive():
         sw.cfg["keepalive"] = bool(keepalive_var.get())
         save_config(sw.cfg)
         q.put(("log", "连签保障已开启：签到后会为无会话账号自动发起最小保活会话。"
                 if sw.cfg["keepalive"] else
                 "连签保障已关闭：不再自动发起保活会话。"))
+
+    def toggle_keepalive_delete():
+        sw.cfg["keepalive_delete_session"] = bool(keepalive_delete_var.get())
+        save_config(sw.cfg)
+        q.put(("log", "已开启：每次保活会话完成后会自动删除本次会话（仅删保活产生的会话）。"
+                if sw.cfg["keepalive_delete_session"] else
+                "已关闭：保活会话将保留（与原行为一致）。"))
+
+    def toggle_keepalive_cleanup():
+        sw.cfg["keepalive_cleanup_history"] = bool(keepalive_cleanup_var.get())
+        save_config(sw.cfg)
+        q.put(("log", "已开启：批量保活后会检索历史纯保活会话；是否真正删除由“仅预览不执行”开关决定。"
+                if sw.cfg["keepalive_cleanup_history"] else
+                "已关闭：不会自动清理历史会话（与原行为一致）。"))
+
+    def toggle_cleanup_preview():
+        sw.cfg["keepalive_cleanup_preview_only"] = bool(cleanup_preview_var.get())
+        save_config(sw.cfg)
+        q.put(("log", "已开启仅预览保护：自动/手动清理只列出候选，不会删除任何会话。"
+                if sw.cfg["keepalive_cleanup_preview_only"] else
+                "已关闭仅预览保护：自动清理会直接删除候选；手动清理仍需二次确认。"))
 
     def toggle_growth_optional():
         sw.cfg["growth_optional"] = bool(growth_optional_var.get())
@@ -3991,10 +4348,35 @@ def build_benefits_tab(host, sw):
     keepalive_var = tk.BooleanVar(value=bool(sw.cfg.get("keepalive", True)))
     keepalive_check = ttk.Checkbutton(btns, text="签到后保活会话（连签保障）",
                                       variable=keepalive_var, command=toggle_keepalive)
+    keepalive_delete_var = tk.BooleanVar(value=bool(sw.cfg.get("keepalive_delete_session", False)))
+    keepalive_delete_check = ttk.Checkbutton(btns, text="保活后删除本次会话",
+                                             variable=keepalive_delete_var,
+                                             command=toggle_keepalive_delete)
     btn_refresh.pack(side="left")
     btn_checkin.pack(side="left", padx=(8, 0))
     auto_check.pack(side="left", padx=(16, 0))
     keepalive_check.pack(side="left", padx=(16, 0))
+    keepalive_delete_check.pack(side="left", padx=(8, 0))
+
+    cleanup_row = ttk.Frame(win)
+    cleanup_row.pack(fill="x", padx=12, pady=(0, 4))
+    keepalive_cleanup_var = tk.BooleanVar(value=bool(sw.cfg.get("keepalive_cleanup_history", False)))
+    keepalive_cleanup_check = ttk.Checkbutton(
+        cleanup_row, text="保活后自动清理历史纯保活会话（仅删正文核实为 1+1 问答的会话）",
+        variable=keepalive_cleanup_var, command=toggle_keepalive_cleanup)
+    keepalive_cleanup_check.pack(side="left")
+    cleanup_preview_var = tk.BooleanVar(value=bool(sw.cfg.get("keepalive_cleanup_preview_only", True)))
+    cleanup_preview_check = ttk.Checkbutton(
+        cleanup_row, text="仅预览不执行（防误删）",
+        variable=cleanup_preview_var, command=toggle_cleanup_preview)
+    cleanup_preview_check.pack(side="left", padx=(16, 0))
+
+    cleanup_action_row = ttk.Frame(win)
+    cleanup_action_row.pack(fill="x", padx=12, pady=(0, 4))
+    btn_cleanup = ttk.Button(cleanup_action_row, text="预览/清理保活残留会话…", command=do_cleanup)
+    btn_cleanup.pack(side="left")
+    ttk.Label(cleanup_action_row, text="预览模式只列候选；关闭保护后，手动删除仍需二次确认",
+              style="Muted.TLabel").pack(side="left", padx=(12, 0))
 
     growth_row = ttk.Frame(win)
     growth_row.pack(fill="x", padx=12, pady=(0, 4))
