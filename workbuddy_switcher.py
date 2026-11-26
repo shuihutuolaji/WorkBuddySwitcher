@@ -2767,6 +2767,91 @@ def _managed_session_candidates() -> list[tuple[str, str, str]]:
     return out
 
 
+def _conversation_server_state(profile, sid: str, log=print) -> str:
+    """GET 单个会话，返回 'exists'（归属该账号）/ 'gone'（服务端已不存在）/
+    'denied'（无权访问，归属他人）/ 'error'。
+
+    本地 snapshot 的 user_id 会被切换器“会话归到”重写，不能作为归属依据，
+    必须以服务端 GET 为准。
+    """
+    ok, data = wb_api(profile, f"/as/conversations/{sid}", method='GET', log=log)
+    if ok:
+        return 'exists'
+    s = str(data).lower()
+    if '404' in s or 'not found' in s:
+        return 'gone'
+    if '403' in s or 'access denied' in s:
+        return 'denied'
+    return 'error'
+
+
+def _delete_conversation_verified(profiles: dict, sid: str, log=print):
+    """删除会话并复核：先 GET 探测真实归属账号，用归属账号删，再 GET 必须 404 才算成功。
+
+    跨账号删除服务端会返回假成功（HTTP 200 code=0 但实际未删），所以不能轻信
+    _delete_conversation 的返回值，必须按归属 + 复核判定。
+    返回 (status, owner_uid)：status ∈ {'deleted','already_gone','failed'}。
+    """
+    owner = None
+    saw_denied = False
+    for p in profiles.values():
+        st = _conversation_server_state(p, sid, log)
+        if st == 'exists':
+            owner = p
+            break
+        if st == 'denied':
+            saw_denied = True
+    if owner is None:
+        # 没有任何账号能访问：全 404=服务端已删（本地缓存待清）；有 403=无权限（跳过）
+        return ('already_gone' if not saw_denied else 'failed'), None
+    if not _delete_conversation(owner, sid, log):
+        return 'failed', owner.uid
+    after = _conversation_server_state(owner, sid, log)
+    return ('deleted' if after == 'gone' else 'failed'), owner.uid
+
+
+def _purge_local_session(sid: str, log=print) -> bool:
+    """服务端删除后，同步移除本地缓存：workbuddy.db 置 deleted_at + 各账号 snapshot 去项，
+    让侧栏立即消失。仅在 WorkBuddy 未运行时操作，避免锁冲突或被应用覆盖。"""
+    if wb_processes_running():
+        log("    （应用运行中，跳过本地缓存清理，将在下次重启/同步时消失）")
+        return False
+    if DB_PATH.is_file():
+        try:
+            con = sqlite3.connect(str(DB_PATH), timeout=15)
+            try:
+                con.execute(
+                    "UPDATE sessions SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
+                    (int(time.time() * 1000), sid))
+                con.commit()
+            finally:
+                con.close()
+        except Exception as e:  # noqa: BLE001
+            log(f"    ⚠ 本地 DB 标记删除失败：{e}")
+    for snap in WB_DIR.glob("*/sidebar-list-snapshot.json"):
+        try:
+            data = json.loads(snap.read_text(encoding="utf-8"))
+            items = data.get("items", []) or []
+            new_items = [it for it in items if it.get("id") != sid]
+            if len(new_items) != len(items):
+                data["items"] = new_items
+                snap.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
+def _run_history_cleanup(cfg: dict, log=print) -> None:
+    """执行一次历史纯保活清理（受“仅预览不执行”开关门控）。异常只记录不抛出。"""
+    try:
+        preview_only = bool(cfg.get("keepalive_cleanup_preview_only", True))
+        if preview_only:
+            log("历史清理处于“仅预览不执行”模式：仅列出候选，不会删除。")
+        cleanup_pure_keepalive_sessions(cfg, log, execute=not preview_only)
+    except Exception as e:  # noqa: BLE001
+        log(f"⚠ 清理历史保活会话失败（不影响签到/连签）：{e}")
+
+
 def cleanup_pure_keepalive_sessions(cfg: dict, log=print, execute: bool = False) -> dict:
     """清理历史中“仅含保活问答”的纯保活会话。
 
@@ -2800,26 +2885,16 @@ def cleanup_pure_keepalive_sessions(cfg: dict, log=print, execute: bool = False)
         log("没有需要清理的纯保活会话。")
         return result
     for sid, title in candidates:
-        ok = False
-        last_err = ""
-        for owner in owners.get(sid, []):
-            prof = profiles.get(owner)
-            if prof is None:
-                continue
-            try:
-                ok = _delete_conversation(prof, sid, log)
-            except Exception as e:  # noqa: BLE001
-                last_err = str(e)
-                ok = False
-            if ok:
-                break
-        if ok:
+        status, owner_uid = _delete_conversation_verified(profiles, sid, log)
+        if status in ('deleted', 'already_gone'):
             result["deleted"] += 1
-            log(f"  ✓ 已删除 {(title or '(无标题)')[:24]:<24} {sid[:8]}")
+            tag = "已删除" if status == 'deleted' else "已不存在"
+            log(f"  ✓ {tag:<6} {(title or '(无标题)')[:24]:<24} {sid[:8]}")
+            _purge_local_session(sid, log)
         else:
             result["failed"] += 1
-            log(f"  ✗ 删除失败 {(title or '(无标题)')[:24]:<24} {sid[:8]}"
-                + (f"：{last_err}" if last_err else ""))
+            log(f"  ✗ 删除失败 {(title or '(无标题)')[:24]:<24} {sid[:8]}")
+        time.sleep(0.15)  # 避免请求过快触发网关限流
     log(f"清理完成：成功 {result['deleted']} 个，失败 {result['failed']} 个。")
     return result
 
@@ -2843,7 +2918,11 @@ def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
     todo = [p for p in profiles.values()
             if state.get(p.uid, {}).get("date") != today]
     if not todo:
-        log("所有账号今天都已有保活会话，跳过。")
+        log("所有账号今天都已有保活会话，跳过保活"
+            "（配置开启时仍会清理历史纯保活会话）。")
+        if cfg.get("keepalive_cleanup_history"):
+            with _KeepaliveLock():
+                _run_history_cleanup(cfg, log)
         return True
 
     exe = detect_app_exe(cfg)
@@ -2932,15 +3011,9 @@ def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
                     sw.switch_to(origin_uid)
             except Exception as e:  # noqa: BLE001
                 log(f"⚠ 恢复现场失败：{e}")
-        # 批量保活结束后处理历史纯保活会话；仅预览保护开启时只列候选，绝不删除
+        # 批量保活结束后处理历史纯保活会话（即使本次无需保活，上方早返回分支也会执行一次）
         if cfg.get("keepalive_cleanup_history"):
-            try:
-                preview_only = bool(cfg.get("keepalive_cleanup_preview_only", True))
-                if preview_only:
-                    log("历史清理处于“仅预览不执行”模式：仅列出候选，不会删除。")
-                cleanup_pure_keepalive_sessions(cfg, log, execute=not preview_only)
-            except Exception as e:  # noqa: BLE001
-                log(f"⚠ 清理历史保活会话失败（不影响签到/连签）：{e}")
+            _run_history_cleanup(cfg, log)
     return ok_all
 
 
