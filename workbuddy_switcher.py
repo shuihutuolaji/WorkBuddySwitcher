@@ -87,6 +87,7 @@ DEFAULT_OPTIONS = {
     "credit_guard_autoresume": False,      # 切换后自动续跑最近会话（CDP 驱动）
     "credit_guard_resume_prompt": "继续",   # 续跑指令（会话上下文已随迁移带过去）
     "growth_optional": False,     # 可选玩法：旅行/盲盒/能量开 Buddy/补登（默认关闭）
+    "auto_pause_on_activity": True,  # WorkBuddy 运行时暂停所有自动签到/保活/切号（只在应用完全退出后自动执行；默认开）
 }
 
 
@@ -317,6 +318,11 @@ def list_running() -> set[str]:
 
 def wb_processes_running() -> set[str]:
     return {n for n in list_running() if n in WB_PROCESS_NAMES}
+
+
+def _auto_tasks_paused(cfg: dict) -> bool:
+    """自动签到/保活/切号统一保护：WorkBuddy 有任何相关进程运行时都暂停。"""
+    return bool(cfg.get("auto_pause_on_activity", True) and wb_processes_running())
 
 
 def kill_node_daemons() -> None:
@@ -933,12 +939,15 @@ def refresh_profile_token_via_app(sw, prof: Profile, log=print) -> bool:
     return False
 
 
-def refresh_all_tokens(sw, log=print) -> bool:
+def refresh_all_tokens(sw, log=print, automatic: bool = False) -> bool:
     """切换式令牌保活：refresh token 剩余 <14 天的账号，切换登录让应用自行续期。
 
     网关直连刷新不可行（ima 连接器要求 X-Project-Id 授权、Keycloak 登录客户端
     为 confidential），而应用登录态下本来就会续期——切换即可触发并随快照存档。
-    结束后恢复原账号；耗时约每账号 3 分钟。"""
+    结束后恢复原账号；耗时约每账号 3 分钟。自动模式遇 WorkBuddy 运行中直接跳过。"""
+    if automatic and _auto_tasks_paused(sw.cfg):
+        log("WorkBuddy 正在运行，已跳过本次自动令牌续期。")
+        return True
     profiles = load_profiles()
     if not profiles:
         log("没有已登记的账号。")
@@ -1609,9 +1618,13 @@ def local_usage_stats():
             'today_ctx': today_ctx, 'total_ctx': total_ctx, 'sessions': n_sessions}
 
 
-def auto_checkin_all(log, cfg=None):
-    """所有已登记账号执行签到和成长中心任务；两类失败互不影响。"""
+def auto_checkin_all(log, cfg=None, automatic: bool = False):
+    """所有已登记账号执行签到和成长中心任务；两类失败互不影响。
+    自动模式遇 WorkBuddy 运行中直接跳过，手动一键签到不受影响。"""
     cfg = load_config() if cfg is None else cfg
+    if automatic and _auto_tasks_paused(cfg):
+        log("WorkBuddy 正在运行，已跳过本次自动签到与成长中心任务。")
+        return True
     kp = get_protector_key(log)
     if not kp:
         return False
@@ -2543,15 +2556,34 @@ def load_keepalive_state() -> dict:
         return {}
 
 
-def mark_keepalive_done(uid: str) -> None:
-    st = load_keepalive_state()
-    st[uid] = {"date": _today_key()}
+def save_keepalive_state(st: dict) -> None:
     try:
         TOOL_DIR.mkdir(parents=True, exist_ok=True)
         KEEPALIVE_STATE_PATH.write_text(json.dumps(st, ensure_ascii=False, indent=1),
                                         encoding="utf-8")
     except OSError:
         pass
+
+
+def mark_keepalive_done(uid: str) -> None:
+    st = load_keepalive_state()
+    st[uid] = {"date": _today_key()}
+    save_keepalive_state(st)
+
+
+def set_keepalive_retry_after(timestamp: float) -> None:
+    """记录自动保活失败冷却；0 表示清除。手动签到/保活不受此冷却限制。"""
+    st = load_keepalive_state()
+    changed = False
+    if timestamp > 0:
+        if st.get("_retry_after") != timestamp:
+            st["_retry_after"] = timestamp
+            changed = True
+    elif "_retry_after" in st:
+        st.pop("_retry_after", None)
+        changed = True
+    if changed:
+        save_keepalive_state(st)
 
 
 class _KeepaliveLock:
@@ -2605,6 +2637,68 @@ def _max_session_updated_at() -> int:
         return 0
 
 
+def _wb_is_foreground() -> bool:
+    """WorkBuddy 主窗口是否当前在前台（用户正在看/操作）。只读。"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(hwnd, buf, 256)
+        cls = buf.value or ""
+        # Electron 应用的主窗口通常是 Chrome_WidgetWin_1；标题含 WorkBuddy 也认
+        if "workbuddy" in cls.lower() or "chrome_widgetwin_1" in cls.lower():
+            return True
+        user32.GetWindowTextW(hwnd, buf, 256)
+        title = buf.value or ""
+        return "WorkBuddy" in title
+    except Exception:
+        return False
+
+
+def _user_idle_seconds() -> float:
+    """系统最后一次键盘/鼠标输入到现在的秒数；读不到返回 0（保守=用户在动）。只读。"""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return 0.0
+        millis = kernel32.GetTickCount() - lii.dwTime
+        return max(0.0, float(millis) / 1000.0)
+    except Exception:
+        return 0.0
+
+
+def _user_is_active(window_minutes: int = 10) -> bool:
+    """三重判定用户是否正在使用 WorkBuddy：
+
+    1. WorkBuddy 前台窗口活跃（最直接）
+    2. 最近 window_minutes 分钟内有新消息产生（正在聊天或刚聊完）
+    3. 系统无键盘/鼠标空闲（用户在电脑前）
+
+    只要「WB 前台」或「最近新消息」任一成立就算活跃（前台=强信号，新消息=刚用完可能回来）。
+    只读，绝不改状态。
+    """
+    if wb_processes_running() and _wb_is_foreground():
+        return True
+    window_ms = max(1, window_minutes) * 60 * 1000
+    now_ms = int(time.time() * 1000)
+    latest = _max_session_updated_at()
+    if latest > 0 and now_ms - latest < window_ms:
+        return True
+    return False
+
+
 def _delete_conversation(profile, cid: str, log=print) -> bool:
     """调用 WorkBuddy 云端接口删除指定会话：POST /v2/as/conversations/{id}/delete，body {}。
 
@@ -2647,40 +2741,42 @@ def _delete_conversation(profile, cid: str, log=print) -> bool:
         return False
 
 
-def _delete_keepalive_session(profile, newer_than: int, log=print) -> bool:
-    """删除保活刚创建的会话：定位 updated_at > newer_than 且近 5 分钟内新建的会话，走云端删除。
+def _delete_keepalive_session(profile, before_ids: set, cfg: dict, log=print) -> bool:
+    """保活发完立即删除刚创建的那条会话。
 
-    只删保活窗口期内新建的会话，避免误删用户既有会话；任何异常都返回 False，不影响主流程。
+    定位方式：对比保活前后的本地 jsonl 正文集合，新增且正文核实为纯保活的即本次会话。
+    旧方案按本地 DB 的 updated_at 找，应用常常尚未落库，导致反复"未定位到"而漏删；
+    jsonl 在对话过程中就会写入，是可靠的事实源。
+    删除按真实归属账号执行并复核 404，随后同步本地缓存，让侧栏立即消失。
+    任何异常都返回 False，不影响签到与连签；漏掉的由定时历史清理兜底。
     """
-    if not DB_PATH.is_file():
-        log("  未找到本地会话库，跳过删除保活会话。")
-        return False
-    cutoff_created = int((time.time() - 300) * 1000)
     try:
-        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
-        try:
-            row = con.execute(
-                "SELECT id FROM sessions WHERE deleted_at IS NULL "
-                "AND updated_at > ? AND created_at >= ? "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (newer_than, cutoff_created)).fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error as e:
-        log(f"  删除保活会话：读取本地库失败：{e}")
+        after = _index_session_jsonl()
+    except Exception as e:  # noqa: BLE001
+        log(f"  定位保活会话失败（不影响主流程）：{e}")
         return False
-    if not row:
-        log("  未定位到保活新建的会话，跳过删除。")
+    sigs = _keepalive_signatures(cfg)
+    new_sids = [sid for sid in after if sid not in before_ids]
+    pure = [sid for sid in new_sids
+            if _is_pure_keepalive_session(sid, sigs, after)]
+    if not pure:
+        log(f"  未定位到本次保活新增的纯保活会话（期间新增 {len(new_sids)} 个），"
+            "跳过即时删除，由定时清理兜底。")
         return False
-    cid = row[0]
-    log(f"  定位到保活会话 {cid[:8]}…，调用云端删除 …")
+    # 多个命中时取最后写入的那个
+    sid = max(pure, key=lambda s: Path(after[s]).stat().st_mtime)
+    log(f"  定位到保活会话 {sid[:8]}…，按真实归属删除 …")
     try:
-        ok = _delete_conversation(profile, cid, log)
+        status, _owner = _delete_conversation_verified(load_profiles(), sid, log)
     except Exception as e:  # noqa: BLE001
         log(f"  删除保活会话异常（不影响主流程）：{e}")
-        ok = False
-    log(f"  保活会话删除{'成功' if ok else '失败'}（不影响签到与连签计数）。")
-    return ok
+        return False
+    if status in ('deleted', 'already_gone'):
+        _purge_local_session(sid, log)
+        log("  保活会话已删除，本地缓存已同步（不影响签到与连签计数）。")
+        return True
+    log("  保活会话删除复核未通过，保留待定时清理。")
+    return False
 
 
 def _keepalive_signatures(cfg: dict) -> list[str]:
@@ -2810,15 +2906,33 @@ def _delete_conversation_verified(profiles: dict, sid: str, log=print):
     return ('deleted' if after == 'gone' else 'failed'), owner.uid
 
 
-def _purge_local_session(sid: str, log=print) -> bool:
-    """服务端删除后，同步移除本地缓存：workbuddy.db 置 deleted_at + 各账号 snapshot 去项，
-    让侧栏立即消失。仅在 WorkBuddy 未运行时操作，避免锁冲突或被应用覆盖。"""
+def _remove_local_jsonl(sid: str) -> bool:
+    """删除会话正文文件；应用运行中跳过（返回 False），避免与读写冲突。"""
     if wb_processes_running():
-        log("    （应用运行中，跳过本地缓存清理，将在下次重启/同步时消失）")
         return False
+    for p in WB_DIR.glob(f"projects/*/{sid}.jsonl"):
+        try:
+            p.unlink()
+            try:
+                p.parent.rmdir()  # 目录空了顺手清掉
+            except OSError:
+                pass
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _purge_local_session(sid: str, log=print) -> bool:
+    """服务端删除后，同步移除本地缓存，让侧栏消失：
+    workbuddy.db 置 deleted_at + 各账号 snapshot 去项 + 删除残留 jsonl 正文。
+
+    应用运行中也尝试写入（短超时）；若被 SQLite 锁住则留待下次清理，
+    但服务端已删，重启/同步后同样不会再出现。"""
+    db_ok = True
     if DB_PATH.is_file():
         try:
-            con = sqlite3.connect(str(DB_PATH), timeout=15)
+            con = sqlite3.connect(str(DB_PATH), timeout=5)
             try:
                 con.execute(
                     "UPDATE sessions SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
@@ -2827,7 +2941,8 @@ def _purge_local_session(sid: str, log=print) -> bool:
             finally:
                 con.close()
         except Exception as e:  # noqa: BLE001
-            log(f"    ⚠ 本地 DB 标记删除失败：{e}")
+            db_ok = False
+            log(f"    ⚠ 本地 DB 标记删除失败（应用占用中，将随同步清除）：{e}")
     for snap in WB_DIR.glob("*/sidebar-list-snapshot.json"):
         try:
             data = json.loads(snap.read_text(encoding="utf-8"))
@@ -2838,7 +2953,10 @@ def _purge_local_session(sid: str, log=print) -> bool:
                 snap.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         except Exception:  # noqa: BLE001
             pass
-    return True
+    # 删除本地正文，避免孤儿文件在下次扫描时又被当成候选。
+    # 应用运行中不动文件（可能正被读取/重写），只做 DB 与快照标记。
+    _remove_local_jsonl(sid)
+    return db_ok
 
 
 def _run_history_cleanup(cfg: dict, log=print) -> None:
@@ -2864,16 +2982,36 @@ def cleanup_pure_keepalive_sessions(cfg: dict, log=print, execute: bool = False)
         return {"candidates": [], "deleted": 0, "failed": 0}
     sigs = _keepalive_signatures(cfg)
     idx = _index_session_jsonl()
-    raw = _managed_session_candidates()
-    owners: dict[str, list[str]] = {}      # sid -> [可见该会话的账号 uid]（保序）
-    titles: dict[str, str] = {}
-    for sid, title, owner in raw:
-        titles.setdefault(sid, title)
-        owners.setdefault(sid, []).append(owner)
-    candidates = [(sid, titles[sid]) for sid in owners
-                  if _is_pure_keepalive_session(sid, sigs, idx)]
-    log(f"扫描候选本地会话 {len(owners)} 个，其中纯保活 {len(candidates)} 个"
-        f"（正常对话与自动化会话均已保留）。")
+    # 候选以本地正文为准：单轮保活会话常常不进侧栏快照，只扫快照会漏掉绝大多数。
+    snap_titles: dict[str, str] = {}
+    for sid, title, _owner in _managed_session_candidates():
+        snap_titles.setdefault(sid, title)
+    db_rows: dict[str, tuple] = {}
+    if DB_PATH.is_file():
+        try:
+            con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+            try:
+                for sid, title, deleted_at in con.execute(
+                        "SELECT id, title, deleted_at FROM sessions"):
+                    db_rows[sid] = (title, deleted_at)
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            pass
+    candidates: list[tuple[str, str]] = []
+    orphans: list[str] = []
+    for sid in idx:
+        if not _is_pure_keepalive_session(sid, sigs, idx):
+            continue
+        rec = db_rows.get(sid)
+        visible = (sid in snap_titles) or (rec is not None and rec[1] is None)
+        if visible:
+            title = snap_titles.get(sid) or (rec[0] if rec else "") or ""
+            candidates.append((sid, title))
+        else:
+            orphans.append(sid)  # 服务端/本地早已标记删除，只剩残留正文
+    log(f"本地纯保活会话 {len(candidates) + len(orphans)} 个：侧栏可见待删 {len(candidates)} 个，"
+        f"本地残留待清理 {len(orphans)} 个（正常对话与自动化会话均已保留）。")
     result = {"candidates": candidates, "deleted": 0, "failed": 0}
     if not execute:
         for sid, title in candidates[:20]:
@@ -2881,8 +3019,15 @@ def cleanup_pure_keepalive_sessions(cfg: dict, log=print, execute: bool = False)
         if len(candidates) > 20:
             log(f"  …另有 {len(candidates) - 20} 个，不再逐一列出。")
         return result
+    # 先清掉只剩本地残留的正文（服务端早已删除，无需再请求）
+    if orphans:
+        removed = sum(1 for sid in orphans if _remove_local_jsonl(sid))
+        if removed:
+            log(f"已清理本地残留正文 {removed} 个。")
+        if removed < len(orphans):
+            log(f"另有 {len(orphans) - removed} 个残留正文，待 WorkBuddy 关闭后清理。")
     if not candidates:
-        log("没有需要清理的纯保活会话。")
+        log("没有需要删除的纯保活会话。")
         return result
     for sid, title in candidates:
         status, owner_uid = _delete_conversation_verified(profiles, sid, log)
@@ -2899,13 +3044,12 @@ def cleanup_pure_keepalive_sessions(cfg: dict, log=print, execute: bool = False)
     return result
 
 
-def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
+def ensure_all_daily_sessions(cfg: dict, log=print, automatic: bool = False) -> bool:
     """连签保障：确保每个账号今天都发生过一次会话（系统判定活跃、发连签奖励的依据）。
 
     只处理“今天还没保活过”的账号。当前账号若应用在跑就直接驱动（旧实例没带
     调试端口则重启一次补上），其余账号通过切换（退出→恢复登录态→重启）逐个
-    驱动；结束后恢复原账号现场。
-    """
+    驱动；结束后恢复原账号现场。自动模式只允许在 WorkBuddy 完全退出后执行。"""
     if not cfg.get("keepalive", True):
         log("连签保障未开启（积分面板可打开），跳过会话保活。")
         return True
@@ -2920,9 +3064,21 @@ def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
     if not todo:
         log("所有账号今天都已有保活会话，跳过保活"
             "（配置开启时仍会清理历史纯保活会话）。")
+        if automatic:
+            set_keepalive_retry_after(0)
         if cfg.get("keepalive_cleanup_history"):
             with _KeepaliveLock():
                 _run_history_cleanup(cfg, log)
+        return True
+
+    # 自动保活统一保护：只要 WorkBuddy 仍在运行就跳过，凌晨也不例外。
+    # 手动一键签到/CLI keepalive 的 automatic=False，保留原有人工触发行为。
+    if automatic and _auto_tasks_paused(cfg):
+        log(f"WorkBuddy 正在运行，已暂停本次自动保活（{'、'.join(p.display for p in todo)}），"
+            f"关闭应用后自动补跑。")
+        # 历史清理不切号、不打断使用，运行中也照常执行
+        if cfg.get("keepalive_cleanup_history"):
+            _run_history_cleanup(cfg, log)
         return True
 
     exe = detect_app_exe(cfg)
@@ -2986,12 +3142,13 @@ def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
                             okc2, msgc = daily_checkin(prof, log=log)
                             log(f"  {prof.display} 签到（卡片未出现，走 API）：{msgc}")
                     before_max = _max_session_updated_at()
+                    before_ids = set(_index_session_jsonl())  # 保活前的正文集合，用于定位本次新会话
                     if drive_keepalive_session(ws_url, prompt, log):
                         mark_keepalive_done(prof.uid)
                         log(f"✓ {prof.display} 保活会话完成，今天可正常累计连签。")
                         if cfg.get("keepalive_delete_session"):
                             try:
-                                _delete_keepalive_session(prof, before_max, log)
+                                _delete_keepalive_session(prof, before_ids, cfg, log)
                             except Exception as e:  # noqa: BLE001
                                 log(f"⚠ {prof.display} 保活会话删除失败"
                                     f"（不影响签到/连签）：{e}")
@@ -3014,6 +3171,14 @@ def ensure_all_daily_sessions(cfg: dict, log=print) -> bool:
         # 批量保活结束后处理历史纯保活会话（即使本次无需保活，上方早返回分支也会执行一次）
         if cfg.get("keepalive_cleanup_history"):
             _run_history_cleanup(cfg, log)
+    if automatic:
+        if ok_all:
+            set_keepalive_retry_after(0)
+        else:
+            retry_at = time.time() + 3600
+            set_keepalive_retry_after(retry_at)
+            log(f"本次自动保活未全部成功，已进入 1 小时冷却（{datetime.fromtimestamp(retry_at).strftime('%H:%M')} 后再试），"
+                "避免每 5 分钟反复切号；手动一键签到可立即重试。")
     return ok_all
 
 
@@ -3060,15 +3225,15 @@ def run_cli(argv: list[str]) -> int:
     if cmd == "checkin":
         # 先走逐账号流程：界面卡片领取优先（按钮同步为已领取）+ 连签保活，
         # 卡片未出现时流程内部已用 API 兜底
-        ensure_all_daily_sessions(sw.cfg, log)
+        ensure_all_daily_sessions(sw.cfg, log, automatic=True)
         # 清扫：循环未覆盖的账号（如今天已保活但还没签到）用 API 补签（幂等）
-        ok = auto_checkin_all(log, sw.cfg)
+        ok = auto_checkin_all(log, sw.cfg, automatic=True)
         benefit_snapshot(log)  # 顺手刷新主页面提醒条的缓存
         snapshot_usage_history()  # 记录当日积分快照（次日差值算精确日消耗）
         if sw.cfg.get("token_refresh", True):
             # 切换式令牌保活：refresh token 剩余 <14 天的账号让应用自行续期
             #（需要切换账号、每次约 3 分钟，放在最后避免拖慢签到主流程）
-            refresh_all_tokens(Switcher(log), log)
+            refresh_all_tokens(Switcher(log), log, automatic=True)
         return 0 if ok else 1
 
     if cmd == "keepalive":
@@ -3645,31 +3810,47 @@ def run_gui() -> None:
              "keepalive_warn_day": None, "tz_warn_day": None}
 
     def keepalive_catchup():
-        """每日连登兜底：活跃地图要求「当天真实完成一次对话」，纯 API 签到不算。
-        只有 ensure_all_daily_sessions 能产生对话，而它原本只在一键签到/09:05 定时跑，
-        定时任务一旦失败就会断登。这里加一层常驻兜底：
-        凌晨（0~7 点，无人使用）自动补一次保活会话；白天只提醒、不强制切号打断。"""
-        if not sw.cfg.get("keepalive", True) or busy["flag"]:
+        """每日连登兜底：仅在 WorkBuddy 完全退出后自动补保活。
+        失败持久化 1 小时冷却，且进行中防重入，避免每 5 分钟反复切号。"""
+        if (not sw.cfg.get("keepalive", True) or busy["flag"]
+                or _auto.get("keepalive_running") or _auto_tasks_paused(sw.cfg)):
             return
         today = datetime.now().strftime('%Y-%m-%d')
         state = load_keepalive_state()
+        retry_after = float(state.get("_retry_after", 0) or 0)
+        if retry_after > time.time():
+            _auto["next_keepalive"] = retry_after
+            return
         todo = [p for p in load_profiles().values()
                 if state.get(p.uid, {}).get("date") != today]
         if not todo:
             return
-        hour = datetime.now().hour
-        if 0 <= hour < 7:
-            def job():
+
+        def job():
+            def L(m):
+                q.put(("info", m))
+                log_file_write("[auto] " + m)
+
+            _auto["keepalive_running"] = True
+            try:
+                ensure_all_daily_sessions(sw.cfg, L, automatic=True)
+                retry_at = float(load_keepalive_state().get("_retry_after", 0) or 0)
+                if retry_at > time.time():
+                    _auto["next_keepalive"] = retry_at
+            except Exception as e:  # noqa: BLE001
+                retry_at = time.time() + 3600
+                set_keepalive_retry_after(retry_at)
+                _auto["next_keepalive"] = retry_at
+                q.put(("error", f"（连登兜底）保活出错：{e}；已暂停自动重试 1 小时。"))
+                log_file_write(f"[auto] （连登兜底）保活出错：{e}；已暂停自动重试 1 小时。")
+            finally:
+                _auto["keepalive_running"] = False
                 try:
-                    ensure_all_daily_sessions(sw.cfg, lambda m: q.put(("info", m)))
                     root.after(0, refresh)
-                except Exception as e:  # noqa: BLE001
-                    q.put(("error", f"（连登兜底）保活出错：{e}"))
-            threading.Thread(target=job, daemon=True).start()
-        elif _auto.get("keepalive_warn_day") != today:
-            _auto["keepalive_warn_day"] = today
-            q.put(("info", f"（连登提醒）{'、'.join(p.display for p in todo)} 今天还没有会话，"
-                           "活跃地图可能断登；点「一键签到」立即补齐，或等今晚凌晨自动补。"))
+                except Exception:  # noqa: BLE001
+                    pass
+
+        threading.Thread(target=job, daemon=True).start()
 
     def timezone_check():
         """系统时区若非 UTC+8，会使本地日期与 WB 服务器（UTC+8）错位，
@@ -3691,6 +3872,8 @@ def run_gui() -> None:
     def catchup_checkin():
         def job():
             try:
+                if _auto_tasks_paused(sw.cfg):
+                    return
                 if not get_protector_key(lambda m: None):
                     return
                 for p in load_profiles().values():
@@ -3714,6 +3897,8 @@ def run_gui() -> None:
     def credit_guard_tick():
         def job():
             try:
+                if _auto_tasks_paused(sw.cfg):
+                    return
                 switched, _ = guard_switch_if_low(
                     sw.cfg, log=lambda m: q.put(("info", m)))
             except Exception as e:  # noqa: BLE001
@@ -3738,28 +3923,59 @@ def run_gui() -> None:
                                "下次一键签到时会自动切换续期，无需手动处理。"))
         threading.Thread(target=job, daemon=True).start()
 
+    def cleanup_job():
+        """历史纯保活清理：不切号、不打断使用，WorkBuddy 运行中也执行。"""
+        def L(m):
+            q.put(("info", m))
+            log_file_write("[cleanup] " + m)
+        try:
+            with _KeepaliveLock():
+                _run_history_cleanup(sw.cfg, L)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                root.after(0, refresh)
+            except Exception:  # noqa: BLE001
+                pass
+
     def auto_tick():
         try:
             if not busy["flag"]:
+                auto_paused = _auto_tasks_paused(sw.cfg)
                 today = datetime.now().strftime('%Y-%m-%d')
                 try:
                     iv = int(sw.cfg.get("auto_checkin_interval", 30))
                 except (TypeError, ValueError):
                     iv = 30
-                if iv > 0 and time.time() >= _auto["next_checkin"]:
+                # 自动签到、成长中心、保活、积分保护共用同一运行中保护；
+                # 暂停时不重置到期时间，WorkBuddy 关闭后下一分钟即可补跑。
+                if not auto_paused and iv > 0 and time.time() >= _auto["next_checkin"]:
                     _auto["next_checkin"] = time.time() + max(iv, 1) * 60
                     catchup_checkin()
-                if (sw.cfg.get("credit_guard", False) and not busy["flag"]
-                        and time.time() >= _auto.get("next_credit", 0)):
-                    _auto["next_credit"] = time.time() + 120  # 每 2 分钟查一次余额
-                    credit_guard_tick()
                 if _auto["refresh_day"] != today and sw.cfg.get("token_refresh", True):
                     _auto["refresh_day"] = today
-                    token_refresh_check()
+                    token_refresh_check()  # 只读检测与提醒，不切换、不签到
                 timezone_check()
-                if time.time() >= _auto.get("next_keepalive", 0):
-                    _auto["next_keepalive"] = time.time() + 300  # 每 5 分钟检查一次连登
-                    keepalive_catchup()
+                # 历史清理独立于保活：每 6 小时一次（启动后首轮立即执行）
+                if (sw.cfg.get("keepalive_cleanup_history") and not busy["flag"]
+                        and time.time() >= _auto.get("next_cleanup", 0)):
+                    _auto["next_cleanup"] = time.time() + 6 * 3600
+                    threading.Thread(target=cleanup_job, daemon=True).start()
+                if not auto_paused:
+                    if (sw.cfg.get("credit_guard", False) and not busy["flag"]
+                            and time.time() >= _auto.get("next_credit", 0)):
+                        _auto["next_credit"] = time.time() + 120
+                        credit_guard_tick()
+                    if time.time() >= _auto.get("next_keepalive", 0):
+                        _auto["next_keepalive"] = time.time() + 300
+                        keepalive_catchup()
+                if auto_paused and not _auto.get("pause_logged"):
+                    _auto["pause_logged"] = True
+                    q.put(("info", "（自动保护）WorkBuddy 正在运行，"
+                           "已暂停自动签到、保活、切号和积分保护，关闭应用后自动恢复。"))
+                elif not auto_paused:
+                    _auto["pause_logged"] = False
         except Exception:  # noqa: BLE001  定时循环自身绝不能死
             pass
         root.after(60_000, auto_tick)
@@ -4190,22 +4406,33 @@ def build_benefits_tab(host, sw):
                 kind, payload = q.get_nowait()
                 if kind == "log":
                     log_var.set(payload)
-                elif kind == "row1":
-                    tv1.insert("", "end", values=payload)
-                elif kind == "row2":
-                    values, tag = payload
-                    tv2.insert("", "end", values=values, tags=(tag,) if tag else ())
-                elif kind == "row2c":  # 签到赠送批次：折叠为一行，点击展开
-                    values, tag, children = payload
-                    iid = tv2.insert("", "end", values=values,
-                                     tags=((tag,) if tag else ()) + ("toggle",))
-                    ck_children[iid] = children
+                elif kind == "replace":
+                    # 新数据全部到齐后再整体替换；请求期间保留旧表格，避免长时间空白。
+                    rows1, rows2 = payload
+                    for iid in tv1.get_children():
+                        tv1.delete(iid)
+                    for iid in tv2.get_children():
+                        tv2.delete(iid)
+                    ck_children.clear()
+                    ck_open.clear()
+                    ck_toggle_owner.clear()
+                    for row in rows1:
+                        tv1.insert("", "end", values=row)
+                    for row_kind, row_payload in rows2:
+                        if row_kind == "row2":
+                            values, tag = row_payload
+                            tv2.insert("", "end", values=values, tags=(tag,) if tag else ())
+                        else:
+                            values, tag, children = row_payload
+                            iid = tv2.insert("", "end", values=values,
+                                             tags=((tag,) if tag else ()) + ("toggle",))
+                            ck_children[iid] = children
                 # 说明：托盘消息（tray_* / open_benefits / open_usage / app_exit）由主窗口
                 # run_gui.poll_queue 统一处理。这里的旧分支引用的是 run_gui 的闭包变量
                 # （root / ui_log / run_async / tray_notify / _tray / render_banner），
                 # 在积分面板作用域里根本不存在，一旦被触发就是 NameError，会直接打断本
                 # 窗口的轮询循环、导致面板数据空白。本窗口队列实际只产生
-                # log / row1 / row2 / stats / done，故移除这些死分支。
+                # log / replace / stats / done，故移除这些死分支。
                 elif kind == "stats":
                     stats_var.set(payload)
                 elif kind == "refresh":
@@ -4272,37 +4499,35 @@ def build_benefits_tab(host, sw):
         threading.Thread(target=run, daemon=True).start()
 
     def refresh_data(force=False):
-        """拉取签到状态与积分批次。非强制时 60 秒内不重复打接口（切页复用上次结果）。"""
+        """三账号并行拉取签到状态与积分批次；新数据到齐前保留旧表格。"""
         if busy["f"]:
             return
         if not force and time.time() - last_upd["at"] < 60:
             return
         last_upd["at"] = time.time()
-        for iid in tv1.get_children():
-            tv1.delete(iid)
-        for iid in tv2.get_children():
-            tv2.delete(iid)
-        ck_children.clear()
-        ck_open.clear()
+        upd_var.set("正在后台并行刷新（当前保留上次数据）…")
 
         def job():
             def L(m):
                 q.put(("log", m))
             if not get_protector_key(L):
                 return
-            for p in load_profiles().values():
+            profiles = list(load_profiles().values())
+
+            def fetch_account(p):
                 ok, st = checkin_status(p, log=L)
                 packs = resource_summary(p, log=L)
                 # total_credits 是累计签到所得，不是余额；可用积分以校正后的有效批次余量合计为准。
                 available = f"{sum(pk['remain'] for pk in packs):g}" if packs is not None else "-"
                 if ok:
-                    q.put(("row1", (p.display,
-                                    "✓ 已签到" if st.get("today_checked_in") else "未签到",
-                                    st.get("streak_days", 0),
-                                    st.get("week_checkin_days", 0),
-                                    available)))
+                    row1 = (p.display,
+                            "✓ 已签到" if st.get("today_checked_in") else "未签到",
+                            st.get("streak_days", 0),
+                            st.get("week_checkin_days", 0),
+                            available)
                 else:
-                    q.put(("row1", (p.display, "令牌失效/错误", "-", "-", available)))
+                    row1 = (p.display, "令牌失效/错误", "-", "-", available)
+                rows2 = []
                 if packs:
                     def _pack_vals(pk):
                         exp, days, tag = "-", "-", ""
@@ -4319,15 +4544,13 @@ def build_benefits_tab(host, sw):
                         return (p.display, pk['name'][:24],
                                 f"{pk['remain']:g}", f"{pk['total']:g}", exp, days), tag
 
-                    # 同名批次 ≥3 笔的折叠为一行汇总（签到/裂变类每天一笔、太占板面），
-                    # 不按名称关键词匹配（各平台叫法不同），点击可展开明细
+                    # 同名批次 ≥3 笔的折叠为一行汇总，点击可展开明细。
                     groups = {}
                     for pk in packs:
                         groups.setdefault(pk['name'], []).append(pk)
                     for name, group in groups.items():
                         if len(group) < 3:
-                            v, t = _pack_vals(group[0])
-                            q.put(("row2", (v, t)))
+                            rows2.append(("row2", _pack_vals(group[0])))
                             continue
                         vs = [_pack_vals(pk) for pk in group]
                         e0 = min((pk.get("expire") for pk in group if pk.get("expire")),
@@ -4339,10 +4562,20 @@ def build_benefits_tab(host, sw):
                         else:
                             exp_s, d_s = "-", "-"
                         tag = "red" if any(t == "red" for _, t in vs) else ""
-                        q.put(("row2c", ((p.display, f"{name[:20]}（{len(vs)} 笔）",
-                                          f"{sum(pk['remain'] for pk in group):g}",
-                                          f"{sum(pk['total'] for pk in group):g}",
-                                          exp_s, d_s), tag, vs)))
+                        rows2.append(("row2c", ((p.display, f"{name[:20]}（{len(vs)} 笔）",
+                                                 f"{sum(pk['remain'] for pk in group):g}",
+                                                 f"{sum(pk['total'] for pk in group):g}",
+                                                 exp_s, d_s), tag, vs)))
+                return row1, rows2
+
+            results = []
+            if profiles:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(3, len(profiles))) as pool:
+                    results = list(pool.map(fetch_account, profiles))
+            rows1 = [r[0] for r in results]
+            rows2 = [entry for _, entries in results for entry in entries]
+            q.put(("replace", (rows1, rows2)))
             stats = local_usage_stats()
             if stats:
                 q.put(("stats", f"本地用量统计：今日积分 {stats['today_credits']} / 累计 {stats['total_credits']}"
