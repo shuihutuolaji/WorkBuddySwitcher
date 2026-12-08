@@ -77,7 +77,7 @@ DEFAULT_OPTIONS = {
     "memory_mode": "shared",    # shared=共享记忆 / private=各账号独立记忆
     "keepalive": True,          # 签到后自动为无会话账号发起保活会话（连签保障）
     "keepalive_prompt": "1+1等于几？只回答数字，不要解释。",
-    "keepalive_delete_session": False,  # 保活会话完成后自动删除本次会话（默认关：与原行为一致，会话保留）
+    "keepalive_delete_session": True,  # 保活会话发完立即删除本次会话（默认开）
     "keepalive_cleanup_history": False,  # 批量保活后顺带清理历史中“仅含保活问答”的纯保活会话（默认关：破坏性操作，需手动开启）
     "keepalive_cleanup_preview_only": True,  # 清理仅预览不执行（默认开：防误删；关闭后才允许真正删除）
     "auto_checkin_interval": 30,  # 运行期自动补签间隔（分钟，0=关闭）
@@ -4616,9 +4616,9 @@ def build_benefits_tab(host, sw):
     def toggle_keepalive_delete():
         sw.cfg["keepalive_delete_session"] = bool(keepalive_delete_var.get())
         save_config(sw.cfg)
-        q.put(("log", "已开启：每次保活会话完成后会自动删除本次会话（仅删保活产生的会话）。"
+        q.put(("log", "已开启：保活会话发完立即删除（仅删本次保活产生的会话）。"
                 if sw.cfg["keepalive_delete_session"] else
-                "已关闭：保活会话将保留（与原行为一致）。"))
+                "已关闭：保活会话将保留在侧栏中。"))
 
     def toggle_keepalive_cleanup():
         sw.cfg["keepalive_cleanup_history"] = bool(keepalive_cleanup_var.get())
@@ -4654,8 +4654,8 @@ def build_benefits_tab(host, sw):
     keepalive_var = tk.BooleanVar(value=bool(sw.cfg.get("keepalive", True)))
     keepalive_check = ttk.Checkbutton(btns, text="签到后保活会话（连签保障）",
                                       variable=keepalive_var, command=toggle_keepalive)
-    keepalive_delete_var = tk.BooleanVar(value=bool(sw.cfg.get("keepalive_delete_session", False)))
-    keepalive_delete_check = ttk.Checkbutton(btns, text="保活后删除本次会话",
+    keepalive_delete_var = tk.BooleanVar(value=bool(sw.cfg.get("keepalive_delete_session", True)))
+    keepalive_delete_check = ttk.Checkbutton(btns, text="保活会话发完立即删除",
                                              variable=keepalive_delete_var,
                                              command=toggle_keepalive_delete)
     btn_refresh.pack(side="left")
