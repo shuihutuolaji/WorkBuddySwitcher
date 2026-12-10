@@ -1108,6 +1108,30 @@ def checkin_status(profile: Profile, log=print):
     return (ok, data) if ok else (False, str(data))
 
 
+def week_checkin_days(st: dict) -> int:
+    """本周（周一起）已签到天数。
+
+    当前赛季服务端不下发周数据：week_checkin_days 恒为 0、week_progress 全 false、
+    checkin_dates 为 null，直接展示会永远是 0。这里用服务端的连续签到天数推导：
+    今天已签到则本周已过天数 = 星期几+1，否则 = 星期几；本周签到数取两者较小值。
+    若服务端以后恢复了 week_checkin_days，则优先用它。
+    """
+    try:
+        server = int(st.get("week_checkin_days") or 0)
+    except (TypeError, ValueError):
+        server = 0
+    if server > 0:
+        return server
+    try:
+        streak = int(st.get("streak_days") or 0)
+    except (TypeError, ValueError):
+        return 0
+    if streak <= 0:
+        return 0
+    elapsed = datetime.now().weekday() + (1 if st.get("today_checked_in") else 0)
+    return max(0, min(streak, elapsed))
+
+
 def daily_checkin(profile: Profile, log=print):
     results = []
     ok1, data = wb_api(profile, '/billing/meter/daily-checkin', log=log)
@@ -4595,7 +4619,7 @@ def build_benefits_tab(host, sw):
                     row1 = (p.display,
                             "✓ 已签到" if st.get("today_checked_in") else "未签到",
                             st.get("streak_days", 0),
-                            st.get("week_checkin_days", 0),
+                            week_checkin_days(st),
                             available)
                 else:
                     row1 = (p.display, "令牌失效/错误", "-", "-", available)
