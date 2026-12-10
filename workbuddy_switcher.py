@@ -440,6 +440,33 @@ def launch_app(exe_path: str) -> None:
     log_file_write(f"启动 WorkBuddy：{exe_path}")
 
 
+def verify_switch(target_uid: str, log=print, timeout: float = 45.0) -> bool:
+    """启动后复核活动登录文件是否确实切到目标账号。
+
+    WorkBuddy 退出时会把内存中的账号回写到 auth.info。若切换时仍有旧实例残留，
+    文件会被覆盖回原账号，表现就是"日志提示成功、界面还是原账号"。这里以文件为准
+    复核，并等应用真正起来后再确认一次，避免刚启动瞬间读到旧值。
+    """
+    deadline = time.time() + timeout
+    started = False
+    while time.time() < deadline:
+        auth = find_auth_file()
+        uid = auth_uid(auth) if auth else None
+        if wb_processes_running():
+            started = True
+        if uid and uid != target_uid:
+            log(f"⚠ 登录文件被回写为 {uid[:8]}…（目标 {target_uid[:8]}…），本次切换未生效。")
+            return False
+        if started and uid == target_uid:
+            time.sleep(1.5)
+            auth2 = find_auth_file()
+            if auth2 and auth_uid(auth2) == target_uid:
+                return True
+        time.sleep(1.0)
+    log("⚠ 等待 WorkBuddy 启动超时，无法确认切换结果。")
+    return False
+
+
 # ---------------------------------------------------------------- 数据操作
 
 def backup_all(log) -> Path | None:
@@ -676,6 +703,15 @@ class Switcher:
         if not kill_all_workbuddy(self.log):
             raise RuntimeError("WorkBuddy 未能完全退出，已中止切换（未做任何修改）。")
 
+        # 个别环境有守护进程会在关闭后立刻把应用重新拉起；被拉起的旧实例退出时会把
+        # 内存里的账号回写登录文件，造成"日志成功、界面还是原账号"，必须再关一次。
+        for attempt in range(2):
+            if not wb_processes_running():
+                break
+            self.log(f"检测到 WorkBuddy 被重新拉起（第 {attempt + 1} 次），再次关闭 ...")
+            if not kill_all_workbuddy(self.log):
+                raise RuntimeError("WorkBuddy 反复自动重启，未能完全退出，已中止切换。")
+
         backup_all(self.log)
 
         # 1. 快照当前账号（保住它最新的 token）
@@ -685,12 +721,12 @@ class Switcher:
                 self.log(f"已保存当前账号 {r[1].display} 的最新登录态。")
 
         # 2. 恢复目标账号登录态
-        #    （目标就是当前登录账号时跳过恢复：当前文件里的令牌更新鲜，
-        #     刚在上一步被快照保存过，回滚旧快照反而会退化；
-        #     活动文件不存在时（如登录页状态）则直接创建。）
+        #    必须以"关闭后"的文件内容判断：应用退出时会把内存中的账号回写 auth.info，
+        #    关闭前读到的 uid 可能已过期，用它判断会误跳过恢复，导致实际仍是原账号。
         auth = AUTH_DIR / AUTH_FILE_NAME
-        if old_uid == target_uid and auth.is_file():
-            self.log("目标账号即当前登录账号，保留其最新令牌（不回滚快照）。")
+        live_uid = auth_uid(auth) if auth.is_file() else None
+        if live_uid == target_uid and auth.is_file():
+            self.log("退出后登录文件已是目标账号（令牌最新），保留不回滚。")
         else:
             atomic_copy(prof.auth_snapshot, auth)
             self.log(f"登录态已切换为：{prof.display}")
@@ -705,13 +741,17 @@ class Switcher:
         else:
             sync_memory(target_uid, self.log)
 
-        # 5. 侧栏缓存
+        # 5. 侧栏缓存（来源用退出后确认的实际账号）
         if self.cfg.get("share_sidebar"):
-            sync_sidebar(old_uid, target_uid, self.log)
+            sync_sidebar(live_uid or old_uid, target_uid, self.log)
 
-        # 6. 重启应用
+        # 6. 重启应用并复核登录态
         launch_app(exe)
-        self.log(f"WorkBuddy 已以「{prof.display}」身份重新启动。")
+        if not verify_switch(target_uid, self.log):
+            raise RuntimeError(
+                "WorkBuddy 已启动，但登录态复核未通过（登录文件不是目标账号，"
+                "可能被旧进程回写或启动失败）。请完全退出 WorkBuddy 后重试切换。")
+        self.log(f"WorkBuddy 已以「{prof.display}」身份重新启动（登录态已复核）。")
         log_file_write(f"switched -> {target_uid}")
 
     def begin_login_new(self) -> None:
