@@ -32,6 +32,12 @@ WB_DIR = Path.home() / ".workbuddy"
 DB_PATH = WB_DIR / "workbuddy.db"
 MEMORY_DIR = WB_DIR / "memory"
 
+# WorkBuddy 5.13 把登录态迁移到 ~/.workbuddy/auth/（首次启动会复制旧文件并写
+# .migrated 标记），之后只读新路径。旧版仍在 LOCALAPPDATA 下。
+# 两个位置都可能存在，切换时必须都写入，否则应用继续按旧文件登录，
+# 表现为"日志提示切换成功、界面还是原账号"。
+AUTH_DIRS = [WB_DIR / "auth", AUTH_DIR]
+
 TOOL_DIR = WB_DIR / "account-switcher"
 PROFILES_DIR = TOOL_DIR / "profiles"
 BACKUPS_DIR = TOOL_DIR / "backups"
@@ -45,14 +51,17 @@ APP_CANDIDATES = [
     LOCALAPPDATA / "Programs" / "WorkBuddy" / "WorkBuddy.exe",
 ]
 
-# 视为 WorkBuddy 相关、需要关闭的进程名（小写）
-WB_PROCESS_NAMES = {
-    "workbuddy.exe",
+# 主程序进程名（WorkBuddy 5.13+ 改名为 WorkBuddy-app.exe，两个都要认）
+WB_APP_NAMES = {"workbuddy.exe", "workbuddy-app.exe"}
+# 辅助进程：切换时一并关闭，但不作为"应用是否在运行"的依据
+WB_HELPER_NAMES = {
     "workbuddy-editor-sdk-supervisor.exe",
     "sandbox-center.exe",
     "sandbox-cli.exe",
     "sandbox-cli-gc.exe",
 }
+# 视为 WorkBuddy 相关、需要关闭的进程名（小写）
+WB_PROCESS_NAMES = WB_APP_NAMES | WB_HELPER_NAMES
 
 CREATE_NO_WINDOW = 0x08000000  # GUI 进程里调子进程时不闪黑框
 
@@ -169,15 +178,23 @@ def hex_mix(c1: str, c2: str, t: float) -> str:
 
 # ---------------------------------------------------------------- 登录态文件
 
+def auth_file_paths() -> list[Path]:
+    """所有可能被应用读取的登录态文件（5.13 的 ~/.workbuddy/auth 优先）。"""
+    return [d / AUTH_FILE_NAME for d in AUTH_DIRS]
+
+
 def find_auth_file() -> Path | None:
     """只认活动登录文件本身。
 
     注意：auth 目录里还有应用自己生成的轮转备份
     （workbuddy-desktop.<时间戳>.<pid>.<uuid>.info），绝不能当作活动登录态，
     否则快照/恢复都会写错文件（WB 应用找不到活动文件就会进入登录页）。
+    5.13 起活动文件在 ~/.workbuddy/auth/，旧版在 LOCALAPPDATA，按顺序取第一个存在的。
     """
-    preferred = AUTH_DIR / AUTH_FILE_NAME
-    return preferred if preferred.is_file() else None
+    for path in auth_file_paths():
+        if path.is_file():
+            return path
+    return None
 
 
 def read_auth(path: Path) -> dict | None:
@@ -320,9 +337,14 @@ def wb_processes_running() -> set[str]:
     return {n for n in list_running() if n in WB_PROCESS_NAMES}
 
 
+def wb_app_running() -> set[str]:
+    """只统计 WorkBuddy 主程序（不含 sandbox 等辅助进程）。"""
+    return {n for n in list_running() if n in WB_APP_NAMES}
+
+
 def _auto_tasks_paused(cfg: dict) -> bool:
-    """自动签到/保活/切号统一保护：WorkBuddy 有任何相关进程运行时都暂停。"""
-    return bool(cfg.get("auto_pause_on_activity", True) and wb_processes_running())
+    """自动签到/保活/切号统一保护：WorkBuddy 主程序运行时暂停。"""
+    return bool(cfg.get("auto_pause_on_activity", True) and wb_app_running())
 
 
 def kill_node_daemons() -> None:
@@ -380,9 +402,10 @@ def kill_all_workbuddy(log) -> bool:
 
     log(f"检测到运行中的进程：{', '.join(sorted(running))}")
     log("尝试温和关闭 WorkBuddy ...")
-    subprocess.run(["taskkill", "/IM", "WorkBuddy.exe"],
-                   capture_output=True, text=True, errors="replace",
-                   creationflags=CREATE_NO_WINDOW)
+    for name in sorted(WB_PROCESS_NAMES):
+        subprocess.run(["taskkill", "/IM", name],
+                       capture_output=True, text=True, errors="replace",
+                       creationflags=CREATE_NO_WINDOW)
     time.sleep(4)
 
     if wb_processes_running():
@@ -452,7 +475,7 @@ def verify_switch(target_uid: str, log=print, timeout: float = 45.0) -> bool:
     while time.time() < deadline:
         auth = find_auth_file()
         uid = auth_uid(auth) if auth else None
-        if wb_processes_running():
+        if wb_app_running():          # 只认主程序，避免 sandbox 残留造成误判
             started = True
         if uid and uid != target_uid:
             log(f"⚠ 登录文件被回写为 {uid[:8]}…（目标 {target_uid[:8]}…），本次切换未生效。")
@@ -723,13 +746,21 @@ class Switcher:
         # 2. 恢复目标账号登录态
         #    必须以"关闭后"的文件内容判断：应用退出时会把内存中的账号回写 auth.info，
         #    关闭前读到的 uid 可能已过期，用它判断会误跳过恢复，导致实际仍是原账号。
-        auth = AUTH_DIR / AUTH_FILE_NAME
-        live_uid = auth_uid(auth) if auth.is_file() else None
-        if live_uid == target_uid and auth.is_file():
-            self.log("退出后登录文件已是目标账号（令牌最新），保留不回滚。")
-        else:
-            atomic_copy(prof.auth_snapshot, auth)
+        #    5.13 登录态在 ~/.workbuddy/auth，旧版在 LOCALAPPDATA；存在的都要写，
+        #    否则应用读到没改的那份，界面仍是原账号。
+        live_auth = find_auth_file()
+        live_uid = auth_uid(live_auth) if live_auth else None
+        targets = [p for p in auth_file_paths() if p.is_file()] or [auth_file_paths()[0]]
+        changed = False
+        for path in targets:
+            if path.is_file() and auth_uid(path) == target_uid:
+                continue
+            atomic_copy(prof.auth_snapshot, path)
+            changed = True
+        if changed:
             self.log(f"登录态已切换为：{prof.display}")
+        else:
+            self.log("退出后登录文件已是目标账号（令牌最新），保留不回滚。")
 
         # 3. 会话共享
         n_sessions, _ = retag_sessions(target_uid, bool(self.cfg.get("share_automations")), self.log)
@@ -770,14 +801,14 @@ class Switcher:
             raise RuntimeError("WorkBuddy 未能完全退出，已中止。")
         backup_all(self.log)
 
-        auth = find_auth_file()
-        if auth is not None:
-            if cur_uid:
-                snapshot_current()  # 双保险
-            stash = AUTH_DIR / f"{AUTH_FILE_NAME}.stash-{datetime.now():%Y%m%d-%H%M%S}"
-            os.replace(auth, stash)
-            self.log("已暂时移开登录文件（应用将显示登录界面）。")
+        if cur_uid:
+            snapshot_current()  # 双保险
+        for path in [p for p in auth_file_paths() if p.is_file()]:
+            stash = path.with_name(
+                f"{AUTH_FILE_NAME}.stash-{datetime.now():%Y%m%d-%H%M%S}")
+            os.replace(path, stash)
             log_file_write(f"auth stashed -> {stash}")
+        self.log("已暂时移开登录文件（应用将显示登录界面）。")
 
         launch_app(exe)
         self.log("请在 WorkBuddy 登录新账号，完成后回到本窗口点「完成登记」。")
@@ -792,13 +823,14 @@ class Switcher:
         if r is None:
             raise RuntimeError("登录态读取失败，请重试。")
         # 把 begin_login_new 挪出的 stash 备份归档到 backups
-        for s in AUTH_DIR.glob(f"{AUTH_FILE_NAME}.stash-*"):
-            try:
-                bdir = BACKUPS_DIR / ("stash-" + s.stem.split("-")[-1])
-                bdir.mkdir(parents=True, exist_ok=True)
-                os.replace(s, bdir / s.name)
-            except OSError:
-                pass
+        for auth_dir in AUTH_DIRS:
+            for s in auth_dir.glob(f"{AUTH_FILE_NAME}.stash-*"):
+                try:
+                    bdir = BACKUPS_DIR / ("stash-" + s.stem.split("-")[-1])
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    os.replace(s, bdir / s.name)
+                except OSError:
+                    pass
         # 首次归共享：会话与记忆划到新账号
         self.log("提示：如需把现有会话/记忆共享给新账号，请对它执行一次『切换』即可。")
         return r
@@ -819,7 +851,7 @@ def _get_main_pid():
         import psutil
         cands = []
         for p in psutil.process_iter(['pid', 'name']):
-            if (p.info['name'] or '').lower() == 'workbuddy.exe':
+            if (p.info['name'] or '').lower() in WB_APP_NAMES:
                 cands.append(p.info['pid'])
         for pid in cands:
             try:
@@ -2947,8 +2979,8 @@ def _delete_conversation_verified(profiles: dict, sid: str, log=print):
 
 
 def _remove_local_jsonl(sid: str) -> bool:
-    """删除会话正文文件；应用运行中跳过（返回 False），避免与读写冲突。"""
-    if wb_processes_running():
+    """删除会话正文文件；应用主程序运行中跳过（返回 False），避免与读写冲突。"""
+    if wb_app_running():
         return False
     for p in WB_DIR.glob(f"projects/*/{sid}.jsonl"):
         try:
@@ -3149,10 +3181,10 @@ def ensure_all_daily_sessions(cfg: dict, log=print, automatic: bool = False) -> 
                     else:
                         log(f"— {prof.display} 是当前账号，直接发起保活会话 —")
                     ws_url = (_cdp_page_ws(timeout=45)
-                              if wb_processes_running() else None)
+                              if wb_app_running() else None)
                     if ws_url is None and prof.uid == cur_uid:
                         # 应用没在跑，或旧实例没带调试端口：重启一次以启用
-                        if wb_processes_running():
+                        if wb_app_running():
                             log("WorkBuddy 已在运行但未开启调试端口，重启以启用 …")
                             kill_all_workbuddy(log)
                         launch_app(exe)
