@@ -2733,6 +2733,29 @@ def _max_session_updated_at() -> int:
         return 0
 
 
+def _account_session_today(uid: str) -> bool:
+    """该账号今天是否已经发起过会话（手动对话或此前保活留下的）。只读。
+
+    以本地库 sessions.created_at 为准：切换器只改写 user_id、不动 created_at，
+    所以今天新建的会话仍能按账号识别。返回 True 时无需再切号发第二次。
+    """
+    if not DB_PATH.is_file():
+        return False
+    start_ms = int(datetime.now().replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute(
+                "SELECT 1 FROM sessions WHERE deleted_at IS NULL AND user_id=? "
+                "AND created_at >= ? LIMIT 1", (uid, start_ms)).fetchone()
+            return row is not None
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+
 def _wb_is_foreground() -> bool:
     """WorkBuddy 主窗口是否当前在前台（用户正在看/操作）。只读。"""
     try:
@@ -3198,6 +3221,19 @@ def ensure_all_daily_sessions(cfg: dict, log=print, automatic: bool = False) -> 
         try:
             for prof in todo:
                 try:
+                    # 先查服务端签到状态和本地会话记录：用户手动签到过、且今天已经
+                    # 发起过会话的账号，直接算完成，不再切号/启动应用做第二次。
+                    try:
+                        okc, act = checkin_status(prof, log=log)
+                        signed = okc and isinstance(act, dict) \
+                            and act.get('today_checked_in')
+                    except Exception:  # noqa: BLE001
+                        signed = False
+                    has_session = _account_session_today(prof.uid)
+                    if signed and has_session:
+                        mark_keepalive_done(prof.uid)
+                        log(f"  {prof.display} 今天已签到且已有会话，跳过（不切换账号）。")
+                        continue
                     if prof.uid != cur_uid:
                         log(f"— 切换到 {prof.display} 以发起保活会话 —")
                         sw.switch_to(prof.uid)
@@ -3219,12 +3255,6 @@ def ensure_all_daily_sessions(cfg: dict, log=print, automatic: bool = False) -> 
                         checked_ver = True
                         _note_wb_version(log)
                     # 签到：界面卡片领取优先（按钮翻转为「已领取」），API 兜底
-                    try:
-                        okc, act = checkin_status(prof, log=log)
-                        signed = okc and isinstance(act, dict) \
-                            and act.get('today_checked_in')
-                    except Exception:  # noqa: BLE001
-                        signed = False
                     if signed:
                         log(f"  {prof.display} 今天已签到。")
                     else:
@@ -3237,6 +3267,10 @@ def ensure_all_daily_sessions(cfg: dict, log=print, automatic: bool = False) -> 
                         else:
                             okc2, msgc = daily_checkin(prof, log=log)
                             log(f"  {prof.display} 签到（卡片未出现，走 API）：{msgc}")
+                    if has_session:
+                        mark_keepalive_done(prof.uid)
+                        log(f"  {prof.display} 今天已有会话，跳过保活会话（只补签到）。")
+                        continue
                     before_max = _max_session_updated_at()
                     before_ids = set(_index_session_jsonl())  # 保活前的正文集合，用于定位本次新会话
                     if drive_keepalive_session(ws_url, prompt, log):
