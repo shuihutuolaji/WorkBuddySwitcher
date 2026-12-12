@@ -1457,6 +1457,20 @@ def _pick_expire_ms(a: dict):
     return min(future or cands)
 
 
+def _days_left(expire_ms) -> int:
+    """距到期还有几天：按“日期差”算，保证与「到期时间」列显示一致。
+
+    直接用 (到期时刻 - 现在).days 会在到期时刻晚于当前时刻时少算一天：
+    例如 12-18 02:34 在 12-12 16:40 查看得到 5 天，而到期日期 12-18 与今天
+    12-12 的日期差是 6 天，两列放在一起就对不上。返回负数表示已过到期日。
+    """
+    try:
+        return (datetime.fromtimestamp(expire_ms / 1000).date()
+                - datetime.now().date()).days
+    except (TypeError, ValueError, OSError, OverflowError):
+        return -1
+
+
 def resource_summary(profile: Profile, log=print):
     """返回逐笔积分批次 [{name, remain, total, expire}]，按到期时间升序。
     summary 只能空参数调用（拿 PackageCode 列表），批次明细需要带
@@ -1822,13 +1836,12 @@ def benefit_snapshot(log):
     snap = {'updated_at': datetime.now().isoformat(timespec='seconds'), 'accounts': []}
     for p in load_profiles().values():
         packs = resource_summary(p, log=log) or []
-        now = datetime.now()
         exp_warn = total = 0.0
         nearest = None
         for pk in packs:
             total += pk['remain']
             if pk.get('expire'):
-                days = (datetime.fromtimestamp(pk['expire'] / 1000) - now).days
+                days = _days_left(pk['expire'])
                 if 0 <= days <= WARN_DAYS:
                     exp_warn += pk['remain']
                 if nearest is None or pk['expire'] < nearest.get('expire', 0):
@@ -4664,7 +4677,7 @@ def build_benefits_tab(host, sw):
                         if pk.get("expire"):
                             dt = datetime.fromtimestamp(pk["expire"] / 1000)
                             exp = dt.strftime("%Y-%m-%d")
-                            dleft = (dt - datetime.now()).days
+                            dleft = _days_left(pk["expire"])
                             if dleft < 0:
                                 days, tag = "已过期", "red"
                             else:
@@ -4686,7 +4699,7 @@ def build_benefits_tab(host, sw):
                         e0 = min((pk.get("expire") for pk in group if pk.get("expire")),
                                  default=None)
                         if e0:
-                            d0 = (datetime.fromtimestamp(e0 / 1000) - datetime.now()).days
+                            d0 = _days_left(e0)
                             exp_s = datetime.fromtimestamp(e0 / 1000).strftime("%Y-%m-%d")
                             d_s = str(d0) if d0 >= 0 else "已过期"
                         else:
