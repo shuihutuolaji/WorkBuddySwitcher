@@ -27,6 +27,9 @@ from pathlib import Path
 LOCALAPPDATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
 AUTH_DIR = LOCALAPPDATA / "CodeBuddyExtension" / "Data" / "Public" / "auth"
 AUTH_FILE_NAME = "workbuddy-desktop.info"
+# 5.14 起应用会剔除调试端口参数，唯一能开 CDP 的方式是 NODE_ENV=development；
+# 而开发模式会把登录槽位隔离成 *-dev.info，所以保活启动前要把正式登录态复制过去。
+DEV_AUTH_FILE_NAME = "workbuddy-desktop-dev.info"
 
 WB_DIR = Path.home() / ".workbuddy"
 DB_PATH = WB_DIR / "workbuddy.db"
@@ -197,6 +200,25 @@ def find_auth_file() -> Path | None:
     return None
 
 
+def sync_dev_auth() -> None:
+    """把开发槽位里更新的登录态同步回正式槽位。
+
+    保活启动用 NODE_ENV=development 才拿得到 CDP，而开发模式读写的是
+    workbuddy-desktop-dev.info。应用运行期间刷新过的 token 只落在 dev 文件里，
+    回写后正式槽位才是最新的，否则下次切换/快照会拿到过期令牌。
+    """
+    live = find_auth_file()
+    if live is None:
+        return
+    dev = live.with_name(DEV_AUTH_FILE_NAME)
+    try:
+        if dev.is_file() and dev.stat().st_mtime > live.stat().st_mtime + 1:
+            atomic_copy(dev, live)
+            log_file_write("开发槽位登录态已同步回正式槽位")
+    except OSError:
+        pass
+
+
 def read_auth(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -291,6 +313,7 @@ def load_profiles() -> dict[str, Profile]:
 
 def snapshot_current() -> tuple[str, Profile] | None:
     """把当前登录的账号存入档案库，返回 (uid, profile)。未登录返回 None。"""
+    sync_dev_auth()  # 开发槽位里可能才是应用刚刷新过的令牌
     auth = find_auth_file()
     if not auth:
         return None
@@ -456,11 +479,27 @@ def detect_app_exe(cfg: dict) -> str:
 
 def launch_app(exe_path: str) -> None:
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    # --remote-debugging-port：仅监听本机回环，用于连签保障时驱动一条最简会话
+    # 5.14 起应用会主动剔除 --remote-debugging-port 等调试开关（非开发模式）：
+    # 只传命令行参数会被 [WorkBuddy] stripped ... 吞掉，调试端口永远起不来。
+    # 官方留的开关是环境变量：
+    #   NODE_ENV=development -> isDevToolsEnabled() 为真，不再剔除调试参数
+    #   WORKBUDDY_REMOTE_DEBUGGING_PORT -> 应用自行 append 端口与 allow-origins
+    env = os.environ.copy()
+    env["NODE_ENV"] = "development"
+    env["WORKBUDDY_REMOTE_DEBUGGING_PORT"] = str(CDP_PORT)
+    # 开发模式把登录槽位隔离成 workbuddy-desktop-dev.info：先把最新登录态复制过去，
+    # 应用才会以当前账号直接登录；否则会停在登录页，CDP 抓到的页面没有聊天界面。
+    sync_dev_auth()
+    live = find_auth_file()
+    if live is not None:
+        try:
+            atomic_copy(live, live.with_name(DEV_AUTH_FILE_NAME))
+        except OSError:
+            pass
     subprocess.Popen([exe_path, f"--remote-debugging-port={CDP_PORT}"],
-                     cwd=str(Path(exe_path).parent),
+                     cwd=str(Path(exe_path).parent), env=env,
                      creationflags=flags, close_fds=True)
-    log_file_write(f"启动 WorkBuddy：{exe_path}")
+    log_file_write(f"启动 WorkBuddy：{exe_path}（CDP {CDP_PORT}）")
 
 
 def verify_switch(target_uid: str, log=print, timeout: float = 45.0) -> bool:
@@ -2882,15 +2921,20 @@ def _delete_keepalive_session(profile, before_ids: set, cfg: dict, log=print) ->
     删除按真实归属账号执行并复核 404，随后同步本地缓存，让侧栏立即消失。
     任何异常都返回 False，不影响签到与连签；漏掉的由定时历史清理兜底。
     """
-    try:
-        after = _index_session_jsonl()
-    except Exception as e:  # noqa: BLE001
-        log(f"  定位保活会话失败（不影响主流程）：{e}")
-        return False
     sigs = _keepalive_signatures(cfg)
-    new_sids = [sid for sid in after if sid not in before_ids]
-    pure = [sid for sid in new_sids
-            if _is_pure_keepalive_session(sid, sigs, after)]
+    # 刚回复完时 jsonl 可能还没落盘/还没写 assistant 行，稍等再判定几次
+    for _attempt in range(4):
+        try:
+            after = _index_session_jsonl()
+        except Exception as e:  # noqa: BLE001
+            log(f"  定位保活会话失败（不影响主流程）：{e}")
+            return False
+        new_sids = [sid for sid in after if sid not in before_ids]
+        pure = [sid for sid in new_sids
+                if _is_pure_keepalive_session(sid, sigs, after)]
+        if pure:
+            break
+        time.sleep(2)
     if not pure:
         log(f"  未定位到本次保活新增的纯保活会话（期间新增 {len(new_sids)} 个），"
             "跳过即时删除，由定时清理兜底。")
@@ -3263,6 +3307,14 @@ def ensure_all_daily_sessions(cfg: dict, log=print, automatic: bool = False) -> 
                         launch_app(exe)
                         ws_url = _cdp_page_ws(timeout=240)
                     if ws_url is None:
+                        # 调试端口起不来也别耽误签到：先走 API 补签，再报会话失败
+                        if not signed:
+                            try:
+                                okc2, msgc = daily_checkin(prof, log=log)
+                                log(f"  {prof.display} 调试端口未就绪，已改用 API 补签到：{msgc}")
+                                signed = True
+                            except Exception as e:  # noqa: BLE001
+                                log(f"  {prof.display} API 补签到失败：{e}")
                         raise RuntimeError("WorkBuddy 调试端口未就绪（应用未能启动）。")
                     if not checked_ver:
                         checked_ver = True
