@@ -1332,6 +1332,12 @@ def growth_center(profile: Profile, optional=False, log=print):
                         count += 1
                 if count:
                     parts.append(f'已接取 {count} 个未接任务')
+            # 这些任务要人在客户端/微信里操作，工具无法代做，明确写进日志避免误以为漏做
+            leftover = [titles.get(t.get('task_code'), str(t.get('task_code'))) for t in tasks
+                        if not t.get('locked')
+                        and t.get('accept_status') not in ('completed', 'claimed')]
+            if leftover:
+                parts.append('待完成（需人工）：' + '、'.join(leftover))
             for task in tasks:
                 if task.get('locked') or task.get('accept_status') != 'completed':
                     continue
