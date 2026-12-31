@@ -2979,6 +2979,15 @@ def _index_session_jsonl() -> dict[str, str]:
     return idx
 
 
+def _message_text(content) -> str:
+    """取出消息正文：content 可能是字符串，也可能是 [{type, text}, ...] 列表。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(str(x.get("text") or "") for x in content if isinstance(x, dict))
+    return ""
+
+
 def _is_pure_keepalive_session(sid: str, sigs: list[str],
                                jsonl_index: dict[str, str]) -> bool:
     """只读判定会话是否“纯保活”：恰好 1 条用户消息且含保活签名、无工具调用、有回复。
@@ -3006,9 +3015,16 @@ def _is_pure_keepalive_session(sid: str, sigs: list[str],
         if t == "message":
             role = obj.get("role")
             if role == "user":
-                user_n += 1
                 c = obj.get("content")
                 cs = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+                # 5.14 起应用会额外追加一条只含 <system-reminder>（当前时间等）的 user
+                # 消息，它不是用户真正说的话；不排掉它就永远凑不到“恰好 1 条用户消息”，
+                # 纯保活会话会一直判不出来（历史遗留会话也因此删不掉）。
+                body = _message_text(c)
+                body = re.sub(r"<system-reminder>.*?</system-reminder>", "", body, flags=re.S)
+                if not body.strip():
+                    continue
+                user_n += 1
                 if any(s in cs for s in sigs):
                     user_has_sig = True
             elif role == "assistant":
